@@ -57,7 +57,7 @@ struct Args {
     doppler_secret: Option<String>,
 
     /// Authentication type for webhook endpoint
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, env = "AUTH_TYPE")]
     auth_type: Option<AuthTypeKind>,
 
     /// Username for basic auth
