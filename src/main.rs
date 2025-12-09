@@ -41,24 +41,24 @@ struct Args {
     dokploy_host: String,
 
     /// API token to access Dokploy
-    #[arg(env = "DOKPLOY_API_TOKEN")]
+    #[arg(long, env = "DOKPLOY_API_TOKEN")]
     dokploy_token: String,
 
     /// Application ID for Dokploy
     #[arg(short = 'a', long, env = "DOKPLOY_APPLICATION_ID")]
     dokploy_application_id: String,
 
-    /// Optional secret for checking Doppler Signature
-    #[arg(env = "DOPPLER_SECRET")]
-    doppler_secret: Option<String>,
-
     /// Doppler API Token
-    #[arg(env = "DOPPLER_TOKEN")]
+    #[arg(long, env = "DOPPLER_TOKEN")]
     doppler_token: String,
 
+    /// Optional secret for checking Doppler Signature
+    #[arg(long, env = "DOPPLER_SECRET")]
+    doppler_secret: Option<String>,
+
     /// Authentication type for webhook endpoint
-    #[arg(long, value_enum, default_value_t = AuthTypeKind::Bearer)]
-    auth_type: AuthTypeKind,
+    #[arg(long, value_enum)]
+    auth_type: Option<AuthTypeKind>,
 
     /// Username for basic auth
     #[arg(long, required_if_eq("auth_type", "basic"))]
@@ -66,19 +66,24 @@ struct Args {
 
     /// Password (basic auth) or token (bearer auth)
     #[arg(long, env = "AUTH_SECRET")]
-    auth_secret: String,
+    auth_secret: Option<String>,
 }
 
 impl Args {
-    fn auth(&self) -> AuthType {
-        match self.auth_type {
-            AuthTypeKind::Basic => AuthType::Basic {
+    fn auth(&self) -> Option<AuthType> {
+        match (&self.auth_type, &self.auth_secret) {
+            (Some(AuthTypeKind::Basic), Some(secret)) => Some(AuthType::Basic {
                 username: self.auth_username.clone().unwrap(),
-                password: self.auth_secret.clone(),
-            },
-            AuthTypeKind::Bearer => AuthType::Bearer {
-                token: self.auth_secret.clone(),
-            },
+                password: secret.clone(),
+            }),
+            (Some(AuthTypeKind::Bearer), Some(secret)) => Some(AuthType::Bearer {
+                token: secret.clone(),
+            }),
+            // Default to bearer if secret is provided without type
+            (None, Some(secret)) => Some(AuthType::Bearer {
+                token: secret.clone(),
+            }),
+            _ => None,
         }
     }
 }
@@ -128,7 +133,7 @@ struct AppState {
     dokploy_token: String,
     dokploy_application_id: String,
     http_client: reqwest::Client,
-    auth: Arc<AuthType>,
+    auth: Option<Arc<AuthType>>,
 }
 
 /// Request body for Dokploy saveEnvironment endpoint
@@ -145,12 +150,17 @@ async fn auth_middleware(
     request: axum::extract::Request,
     next: Next,
 ) -> Result<axum::response::Response, StatusCode> {
+    // Skip auth check if no auth is configured
+    let Some(ref auth) = state.auth else {
+        return Ok(next.run(request).await);
+    };
+
     let auth_header = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
 
-    let authenticated = match (&*state.auth, auth_header) {
+    let authenticated = match (&**auth, auth_header) {
         (AuthType::Bearer { token }, Some(header)) => {
             header == format!("Bearer {}", token) || header == token.as_str()
         }
@@ -432,7 +442,11 @@ async fn main() {
     let args = Args::parse();
 
     let http_client = reqwest::Client::new();
-    let auth = Arc::new(args.auth());
+    let auth = args.auth().map(Arc::new);
+
+    if auth.is_none() {
+        warn!("No authentication configured - webhook endpoint is unprotected");
+    }
 
     let state = AppState {
         doppler_secret: args.doppler_secret,
