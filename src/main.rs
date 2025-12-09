@@ -264,6 +264,45 @@ async fn update_dokploy_environment(
     Ok(())
 }
 
+/// Request body for Dokploy redeploy endpoint
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RedeployRequest {
+    application_id: String,
+}
+
+/// Redeploy application in Dokploy
+async fn redeploy_dokploy_application(
+    client: &reqwest::Client,
+    host: &str,
+    token: &str,
+    application_id: &str,
+) -> Result<(), String> {
+    let url = format!("{}/api/application.redeploy", host.trim_end_matches('/'));
+
+    let request_body = RedeployRequest {
+        application_id: application_id.to_string(),
+    };
+
+    let response = client
+        .post(&url)
+        .header("x-api-key", token)
+        .json(&request_body)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to redeploy Dokploy application: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "Dokploy redeploy API returned error: {} - {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        ));
+    }
+
+    Ok(())
+}
+
 fn verify_signature(secret: &str, body: &[u8], signature: &str) -> bool {
     let Some(hex_sig) = signature.strip_prefix("sha256=") else {
         return false;
@@ -363,6 +402,24 @@ async fn webhook_handler(
     info!(
         application_id = %state.dokploy_application_id,
         "Successfully updated Dokploy environment"
+    );
+
+    // Redeploy the application
+    if let Err(e) = redeploy_dokploy_application(
+        &state.http_client,
+        &state.dokploy_host,
+        &state.dokploy_token,
+        &state.dokploy_application_id,
+    )
+    .await
+    {
+        error!("Failed to redeploy Dokploy application: {}", e);
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+
+    info!(
+        application_id = %state.dokploy_application_id,
+        "Successfully triggered Dokploy redeploy"
     );
 
     StatusCode::OK
