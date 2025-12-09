@@ -65,6 +65,18 @@ Options:
 
 ### Doppler Service Token
 
+**Via CLI:**
+
+```bash
+# Get token for current project/config
+doppler configs tokens create --name "doppler-bridge" --plain
+
+# Or for a specific project and config
+doppler configs tokens create --project your-project --config prd --name "doppler-bridge" --plain
+```
+
+**Via Dashboard:**
+
 1. Log into the [Doppler Dashboard](https://dashboard.doppler.com)
 2. Select your project and config (environment)
 3. Go to **Access** > **Service Tokens**
