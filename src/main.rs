@@ -1,23 +1,25 @@
 use axum::{
     body::Bytes,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    middleware::{self, Next},
     routing::post,
     Router,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use clap::{Parser, ValueEnum};
 use hmac::{Hmac, Mac};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use tracing::{error, info, warn};
 
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum AuthType {
-    BasicAuth { username: String, password: String },
-    BearerAuth { token: String },
+    Basic { username: String, password: String },
+    Bearer { token: String },
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -42,15 +44,19 @@ struct Args {
     #[arg(env = "DOKPLOY_API_TOKEN")]
     dokploy_token: String,
 
-    /// ProjectID for Dokploy
-    #[arg(short = 'P', long)]
-    dokploy_project_id: String,
+    /// Application ID for Dokploy
+    #[arg(short = 'a', long, env = "DOKPLOY_APPLICATION_ID")]
+    dokploy_application_id: String,
 
     /// Optional secret for checking Doppler Signature
     #[arg(env = "DOPPLER_SECRET")]
     doppler_secret: Option<String>,
 
-    /// Authentication type for Dokploy API
+    /// Doppler API Token
+    #[arg(env = "DOPPLER_TOKEN")]
+    doppler_token: String,
+
+    /// Authentication type for webhook endpoint
     #[arg(long, value_enum, default_value_t = AuthTypeKind::Bearer)]
     auth_type: AuthTypeKind,
 
@@ -66,11 +72,11 @@ struct Args {
 impl Args {
     fn auth(&self) -> AuthType {
         match self.auth_type {
-            AuthTypeKind::Basic => AuthType::BasicAuth {
+            AuthTypeKind::Basic => AuthType::Basic {
                 username: self.auth_username.clone().unwrap(),
                 password: self.auth_secret.clone(),
             },
-            AuthTypeKind::Bearer => AuthType::BearerAuth {
+            AuthTypeKind::Bearer => AuthType::Bearer {
                 token: self.auth_secret.clone(),
             },
         }
@@ -117,9 +123,145 @@ struct SecretsDiff {
 #[derive(Clone)]
 struct AppState {
     doppler_secret: Option<String>,
+    doppler_token: String,
     dokploy_host: String,
-    dokploy_project_id: String,
+    dokploy_token: String,
+    dokploy_application_id: String,
+    http_client: reqwest::Client,
     auth: Arc<AuthType>,
+}
+
+/// Request body for Dokploy saveEnvironment endpoint
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveEnvironmentRequest {
+    application_id: String,
+    env: String,
+}
+
+/// Middleware to verify authentication on incoming requests
+async fn auth_middleware(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Result<axum::response::Response, StatusCode> {
+    let auth_header = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+
+    let authenticated = match (&*state.auth, auth_header) {
+        (AuthType::Bearer { token }, Some(header)) => {
+            header == format!("Bearer {}", token) || header == token.as_str()
+        }
+        (AuthType::Basic { username, password }, Some(header)) => {
+            if let Some(encoded) = header.strip_prefix("Basic ") {
+                if let Ok(decoded) = BASE64.decode(encoded) {
+                    if let Ok(credentials) = String::from_utf8(decoded) {
+                        let expected = format!("{}:{}", username, password);
+                        credentials == expected
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+
+    if authenticated {
+        Ok(next.run(request).await)
+    } else {
+        warn!("Unauthorized request - invalid or missing credentials");
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn fetch_doppler_secrets(
+    client: &reqwest::Client,
+    token: &str,
+    project: &str,
+    config: &str,
+) -> Result<HashMap<String, String>, String> {
+    let url = format!(
+        "https://api.doppler.com/v3/configs/config/secrets/download?project={}&config={}&format=json",
+        project, config
+    );
+
+    let response = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch secrets from Doppler: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "Doppler API returned error: {} - {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        ));
+    }
+
+    response
+        .json::<HashMap<String, String>>()
+        .await
+        .map_err(|e| format!("Failed to parse Doppler secrets response: {}", e))
+}
+
+/// Convert secrets HashMap to .env format string
+fn secrets_to_env_string(secrets: &HashMap<String, String>) -> String {
+    secrets
+        .iter()
+        .map(|(key, value)| {
+            // Escape double quotes and wrap value in quotes if it contains special characters
+            let escaped_value = value.replace('\\', "\\\\").replace('"', "\\\"");
+            if value.contains(' ') || value.contains('\n') || value.contains('"') {
+                format!("{}=\"{}\"", key, escaped_value)
+            } else {
+                format!("{}={}", key, value)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Update environment variables in Dokploy
+async fn update_dokploy_environment(
+    client: &reqwest::Client,
+    host: &str,
+    token: &str,
+    application_id: &str,
+    env_string: &str,
+) -> Result<(), String> {
+    let url = format!("{}/api/application.saveEnvironment", host.trim_end_matches('/'));
+
+    let request_body = SaveEnvironmentRequest {
+        application_id: application_id.to_string(),
+        env: env_string.to_string(),
+    };
+
+    let response = client
+        .post(&url)
+        .header("x-api-key", token)
+        .json(&request_body)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to update Dokploy environment: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "Dokploy API returned error: {} - {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        ));
+    }
+
+    Ok(())
 }
 
 fn verify_signature(secret: &str, body: &[u8], signature: &str) -> bool {
@@ -183,7 +325,45 @@ async fn webhook_handler(
         "Received Doppler webhook"
     );
 
-    // TODO: Update environment variables and trigger Dokploy deployment here
+    // Fetch secrets from Doppler
+    let secrets = match fetch_doppler_secrets(
+        &state.http_client,
+        &state.doppler_token,
+        &payload.config.project,
+        &payload.config.name,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            error!("Failed to fetch secrets from Doppler: {}", e);
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+    };
+
+    info!(secret_count = secrets.len(), "Fetched secrets from Doppler");
+
+    // Convert to env string format
+    let env_string = secrets_to_env_string(&secrets);
+
+    // Update Dokploy environment
+    if let Err(e) = update_dokploy_environment(
+        &state.http_client,
+        &state.dokploy_host,
+        &state.dokploy_token,
+        &state.dokploy_application_id,
+        &env_string,
+    )
+    .await
+    {
+        error!("Failed to update Dokploy environment: {}", e);
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+
+    info!(
+        application_id = %state.dokploy_application_id,
+        "Successfully updated Dokploy environment"
+    );
 
     StatusCode::OK
 }
@@ -194,15 +374,22 @@ async fn main() {
 
     let args = Args::parse();
 
+    let http_client = reqwest::Client::new();
+    let auth = Arc::new(args.auth());
+
     let state = AppState {
-        doppler_secret: args.doppler_secret.clone(),
-        dokploy_host: args.dokploy_host.clone(),
-        dokploy_project_id: args.dokploy_project_id.clone(),
-        auth: Arc::new(args.auth()),
+        doppler_secret: args.doppler_secret,
+        doppler_token: args.doppler_token,
+        dokploy_host: args.dokploy_host,
+        dokploy_token: args.dokploy_token,
+        dokploy_application_id: args.dokploy_application_id,
+        http_client,
+        auth,
     };
 
     let app = Router::new()
         .route("/webhook", post(webhook_handler))
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state);
 
     let addr = format!("0.0.0.0:{}", args.port);
