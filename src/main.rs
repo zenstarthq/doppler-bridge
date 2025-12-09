@@ -11,8 +11,8 @@ use clap::{Parser, ValueEnum};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::{collections::HashMap, sync::Arc};
-use tracing::{error, info, warn};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tracing::{debug, error, info, warn};
 
 type HmacSha256 = Hmac<Sha256>;
 
