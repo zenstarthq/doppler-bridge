@@ -202,25 +202,42 @@ async fn fetch_doppler_secrets(
         project, config
     );
 
+    debug!(url = %url, project = %project, config = %config, "Fetching secrets from Doppler API");
+
     let response = client
         .get(&url)
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| format!("Failed to fetch secrets from Doppler: {}", e))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                error!(error = %e, url = %url, "Timeout while fetching secrets from Doppler");
+                format!("Timeout fetching secrets from Doppler: {}", e)
+            } else if e.is_connect() {
+                error!(error = %e, url = %url, "Connection error while fetching secrets from Doppler");
+                format!("Connection error fetching secrets from Doppler: {}", e)
+            } else {
+                error!(error = %e, url = %url, "Failed to fetch secrets from Doppler");
+                format!("Failed to fetch secrets from Doppler: {}", e)
+            }
+        })?;
 
-    if !response.status().is_success() {
-        return Err(format!(
-            "Doppler API returned error: {} - {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
+    let status = response.status();
+    debug!(status = %status, "Received response from Doppler API");
+
+    if !status.is_success() {
+        let error_body = response.text().await.unwrap_or_default();
+        error!(status = %status, body = %error_body, "Doppler API returned error");
+        return Err(format!("Doppler API returned error: {} - {}", status, error_body));
     }
 
     response
         .json::<HashMap<String, String>>()
         .await
-        .map_err(|e| format!("Failed to parse Doppler secrets response: {}", e))
+        .map_err(|e| {
+            error!(error = %e, "Failed to parse Doppler secrets response");
+            format!("Failed to parse Doppler secrets response: {}", e)
+        })
 }
 
 /// Convert secrets HashMap to .env format string
@@ -250,6 +267,8 @@ async fn update_dokploy_environment(
 ) -> Result<(), String> {
     let url = format!("{}/api/application.saveEnvironment", host.trim_end_matches('/'));
 
+    debug!(url = %url, application_id = %application_id, "Updating Dokploy environment");
+
     let request_body = SaveEnvironmentRequest {
         application_id: application_id.to_string(),
         env: env_string.to_string(),
@@ -261,14 +280,26 @@ async fn update_dokploy_environment(
         .json(&request_body)
         .send()
         .await
-        .map_err(|e| format!("Failed to update Dokploy environment: {}", e))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                error!(error = %e, url = %url, "Timeout while updating Dokploy environment");
+                format!("Timeout updating Dokploy environment: {}", e)
+            } else if e.is_connect() {
+                error!(error = %e, url = %url, "Connection error while updating Dokploy environment");
+                format!("Connection error updating Dokploy environment: {}", e)
+            } else {
+                error!(error = %e, url = %url, "Failed to update Dokploy environment");
+                format!("Failed to update Dokploy environment: {}", e)
+            }
+        })?;
 
-    if !response.status().is_success() {
-        return Err(format!(
-            "Dokploy API returned error: {} - {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
+    let status = response.status();
+    debug!(status = %status, "Received response from Dokploy saveEnvironment API");
+
+    if !status.is_success() {
+        let error_body = response.text().await.unwrap_or_default();
+        error!(status = %status, body = %error_body, "Dokploy saveEnvironment API returned error");
+        return Err(format!("Dokploy API returned error: {} - {}", status, error_body));
     }
 
     Ok(())
@@ -290,6 +321,8 @@ async fn redeploy_dokploy_application(
 ) -> Result<(), String> {
     let url = format!("{}/api/application.redeploy", host.trim_end_matches('/'));
 
+    debug!(url = %url, application_id = %application_id, "Triggering Dokploy redeploy");
+
     let request_body = RedeployRequest {
         application_id: application_id.to_string(),
     };
@@ -300,14 +333,26 @@ async fn redeploy_dokploy_application(
         .json(&request_body)
         .send()
         .await
-        .map_err(|e| format!("Failed to redeploy Dokploy application: {}", e))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                error!(error = %e, url = %url, "Timeout while triggering Dokploy redeploy");
+                format!("Timeout triggering Dokploy redeploy: {}", e)
+            } else if e.is_connect() {
+                error!(error = %e, url = %url, "Connection error while triggering Dokploy redeploy");
+                format!("Connection error triggering Dokploy redeploy: {}", e)
+            } else {
+                error!(error = %e, url = %url, "Failed to redeploy Dokploy application");
+                format!("Failed to redeploy Dokploy application: {}", e)
+            }
+        })?;
 
-    if !response.status().is_success() {
-        return Err(format!(
-            "Dokploy redeploy API returned error: {} - {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
+    let status = response.status();
+    debug!(status = %status, "Received response from Dokploy redeploy API");
+
+    if !status.is_success() {
+        let error_body = response.text().await.unwrap_or_default();
+        error!(status = %status, body = %error_body, "Dokploy redeploy API returned error");
+        return Err(format!("Dokploy redeploy API returned error: {} - {}", status, error_body));
     }
 
     Ok(())
@@ -441,7 +486,13 @@ async fn main() {
 
     let args = Args::parse();
 
-    let http_client = reqwest::Client::new();
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .expect("Failed to create HTTP client");
+
+    info!("HTTP client configured with 30s request timeout, 10s connect timeout");
     let auth = args.auth().map(Arc::new);
 
     if auth.is_none() {
